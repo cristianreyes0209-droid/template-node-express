@@ -276,6 +276,57 @@ async function transcribirAudioWhatsApp(mediaId: string, mimeType?: string): Pro
   }
 }
 
+// Descarga la foto de un comprobante de pago y le pide a Gemini el monto que muestra.
+// Nunca bloquea el flujo: si algo falla (red, cuota, imagen ilegible) devuelve null.
+async function validarComprobanteWhatsApp(mediaId: string): Promise<{ monto: number } | null> {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  if (!geminiKey) return null;
+  const token = (process.env.WHATSAPP_TOKEN || "").trim();
+  try {
+    const metaRes = await fetch(`https://graph.facebook.com/v18.0/${mediaId}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!metaRes.ok) { console.error(`🧾 Error meta media HTTP ${metaRes.status}`); return null; }
+    const metaData = await metaRes.json() as any;
+    const mediaUrl: string | undefined = metaData?.url;
+    const mime = (metaData?.mime_type || "image/jpeg").split(";")[0].trim();
+    if (!mediaUrl) { console.error("🧾 Comprobante sin url"); return null; }
+
+    const imgRes = await fetch(mediaUrl, { headers: { Authorization: `Bearer ${token}` } });
+    if (!imgRes.ok) { console.error(`🧾 Error descargando comprobante HTTP ${imgRes.status}`); return null; }
+    const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+    const imgB64 = imgBuf.toString("base64");
+
+    const gemRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${geminiKey}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [
+            { inline_data: { mime_type: mime, data: imgB64 } },
+            { text: "Esta imagen es un comprobante de pago (transferencia Nequi/Daviplata/Bancolombia). " +
+              "Devuelve SOLO un JSON así: {\"monto\": number} con el valor total transferido/pagado, sin puntos ni símbolos. " +
+              "Si no es un comprobante o no puedes leer el monto, devuelve {\"monto\": null}." }
+          ]}],
+          generationConfig: { temperature: 0, maxOutputTokens: 100 }
+        })
+      }
+    );
+    if (!gemRes.ok) { console.error(`🧾 Error Gemini comprobante HTTP ${gemRes.status}`); return null; }
+    const gemData = await gemRes.json() as any;
+    const rawText: string = gemData?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    const parsed = JSON.parse(jsonMatch[0]);
+    if (typeof parsed.monto !== "number" || !Number.isFinite(parsed.monto)) return null;
+    return { monto: parsed.monto };
+  } catch (e) {
+    console.error("🧾 Error validando comprobante:", e);
+    return null;
+  }
+}
+
 async function sendWhatsAppLocation(phone: string, latitude: number, longitude: number, name?: string) {
   const response = await fetch(
     `https://graph.facebook.com/v18.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
@@ -389,9 +440,11 @@ async function calcularDomicilio(direccionCliente: string, sucursal: string, sub
 
   // Recargo por Dosquebradas (municipio vecino, un poco más lejos)
   const RECARGO_DOSQUEBRADAS = 1000;
-  // Revisa el texto de la dirección, el textoRecargo y el geocodificado de Google (destination_addresses).
-  const destGeo = (data.destination_addresses && data.destination_addresses[0]) || "";
-  const esDosquebradas = esDireccionDosquebradas(`${direccionCliente} ${textoRecargo || ""} ${destGeo}`);
+  // Solo se revisa lo que el cliente escribió (dirección/textoRecargo), NO el geocodificado de
+  // Google (destination_addresses): Google a veces etiqueta direcciones de Pereira cercanas al
+  // límite (ej. unidad Hacienda / Av. San Mateo) como Dosquebradas, y eso bloqueaba por error
+  // domicilios reales de Pereira muy cerca del restaurante.
+  const esDosquebradas = esDireccionDosquebradas(`${direccionCliente} ${textoRecargo || ""}`);
 
   // Domicilio gratis en pedidos >= $100.000 (la promo gana sobre el recargo)
   if (subtotalPedido && subtotalPedido >= 100000) {
@@ -5705,6 +5758,41 @@ return res.sendStatus(200);
     return res.sendStatus(200);
   }
 
+  // Varios números en un solo mensaje (ej. "3, 4" o "3\n4") → retirar todos de una vez.
+  const numerosVarios: number[] = lower.trim().match(/^\d+(?:[\s,;y]+\d+)+$/)
+    ? Array.from(new Set<number>(lower.trim().split(/[\s,;y]+/).map((n: string) => Number(n) - 1)))
+        .filter((i: number) => i >= 0 && i < order.items.length)
+    : [];
+  if (numerosVarios.length > 1) {
+    numerosVarios.sort((a: number, b: number) => b - a).forEach((i: number) => order.items.splice(i, 1));
+    currentOrder = getOrder(phone)!;
+
+    if (!order.items || order.items.length === 0) {
+      limpiarCamposPedido(order);
+      updateOrderStep(phone, "armando_pedido");
+      currentOrder = getOrder(phone)!;
+      if (customer?.name) updateOrderName(phone, customer.name);
+      await sendWhatsAppMessage(phone,
+        "Listo 👍 Ya retiré esos productos.\n\nTu pedido quedó vacío.\n\n¿Qué deseas pedir?");
+      return res.sendStatus(200);
+    }
+    const totalsVarios = calculateTotal(order);
+    const resumenVarios = order.items.map((item: any) => formatLineaItem(item)).join("\n");
+    updateOrderStep(phone, "esperando_confirmacion");
+    currentOrder = getOrder(phone)!;
+    await sendWhatsAppButtons(phone,
+      "Perfecto 👌\n\nTu pedido actualizado es:\n" + resumenVarios +
+      buildResumenFooter(order, totalsVarios, order.domicilioTexto) +
+      "\n\n¿Qué deseas hacer?",
+      [
+        { id: "confirmar",   title: "✅ Confirmar" },
+        { id: "agregar_mas", title: "➕ Agregar" },
+        { id: "4",           title: "📝 Observación" }
+      ]
+    );
+    return res.sendStatus(200);
+  }
+
   const index = Number(lower) - 1;
 
   if (!Number.isNaN(index) && index >= 0 && index < order.items.length) {
@@ -6492,8 +6580,11 @@ return res.sendStatus(200);
     currentOrder = getOrder(phone)!;
     replyMessage = "Por favor envíame tu NIT o cédula y razón social para la factura.";
   } else {
-    // factura_no o texto libre → guardar como observación y continuar al pago
-    if (!noQuiereFact && !esBoton && text.trim().length > 1) {
+    // factura_no o texto libre → guardar como observación y continuar al pago, salvo que el
+    // texto sea sobre descuento/bono (ej. "Aplicar descuento"): eso no es una nota de cocina,
+    // así que no se imprime en el ticket — se deja que el flujo de pago lo resuelva normalmente.
+    const mencionaDescuentoFact = /descuento|bono|cupon|cupón/i.test(lower);
+    if (!noQuiereFact && !esBoton && !mencionaDescuentoFact && text.trim().length > 1) {
       updateOrderGeneralNotes(phone, text.trim());
     }
     updateOrderStep(phone, "esperando_pago");
@@ -6583,6 +6674,18 @@ return res.sendStatus(200);
     // Porción en efectivo declarada (pago mixto) para el recordatorio "efectivo contra entrega".
     const efectivoParcial = order.pagoEfectivoParcial || 0;
 
+    // Validar con Gemini Vision el monto del comprobante contra lo esperado (no bloquea al
+    // cliente en ningún caso; si Gemini falla o no lee nada, simplemente no hay alerta).
+    const montoEsperadoComprobante = totals.total - efectivoParcial;
+    let alertaMontoComprobante = "";
+    try {
+      const lecturaComprobante = await validarComprobanteWhatsApp(imageId);
+      if (lecturaComprobante && Math.abs(lecturaComprobante.monto - montoEsperadoComprobante) > 500) {
+        alertaMontoComprobante =
+          `⚠️ *El comprobante parece decir $${lecturaComprobante.monto.toLocaleString("es-CO")}, pero el pedido es $${montoEsperadoComprobante.toLocaleString("es-CO")} — revisar.*\n\n`;
+      }
+    } catch (e) { console.error("🧾 Error validando comprobante:", e); }
+
     // Consumir el descuento acumulado si se aplicó en este pedido
     if (order.descuentoPct) {
       order.observacionesGenerales = ((order.observacionesGenerales || "") + ` [Descuento ${order.descuentoPct}% aplicado]`).trim();
@@ -6612,6 +6715,7 @@ return res.sendStatus(200);
     }
 
     const resumenParaSucursal =
+      alertaMontoComprobante +
       "📸 COMPROBANTE DE PAGO\n\n" +
       `👤 ${order.nombre || customer?.name || "Cliente"}\n` +
       `📞 ${phone}\n\n` +
