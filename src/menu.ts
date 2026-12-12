@@ -1521,6 +1521,72 @@ aliases: [
           aliases: ["agua", "agua embotellada"]
         },
         {
+          id: "americano",
+          nombre: "Americano",
+          precio: 4000,
+          aliases: ["americano", "cafe americano", "café americano"]
+        },
+        {
+          id: "espresso",
+          nombre: "Espresso",
+          precio: 5000,
+          aliases: ["espresso", "expreso"]
+        },
+        {
+          id: "espresso_doble",
+          nombre: "Espresso doble",
+          precio: 8000,
+          aliases: ["espresso doble", "expreso doble", "doble espresso", "doble expreso"]
+        },
+        {
+          id: "capuchino",
+          nombre: "Capuchino",
+          precio: 7000,
+          aliases: ["capuchino", "capuccino", "cappuccino"]
+        },
+        {
+          id: "cafe_montana",
+          nombre: "Café de montaña",
+          precio: 7000,
+          aliases: ["cafe de montana", "café de montaña", "cafe montana", "cafe de la montana"]
+        },
+        {
+          id: "latte",
+          nombre: "Latte caliente",
+          precio: 7000,
+          aliases: ["latte", "latte caliente"]
+        },
+        {
+          id: "beso_cafe",
+          nombre: "Beso de café",
+          precio: 18000,
+          aliases: ["beso de cafe", "beso de café", "beso café"]
+        },
+        {
+          id: "chocolate_leche",
+          nombre: "Chocolate en leche",
+          precio: 8500,
+          aliases: ["chocolate en leche", "chocolate leche", "chocolate caliente"]
+        },
+        {
+          id: "chocolate_agua",
+          nombre: "Chocolate en agua",
+          precio: 7000,
+          aliases: ["chocolate en agua", "chocolate agua"]
+        },
+        {
+          id: "milo_caliente",
+          nombre: "Milo caliente",
+          precio: 8000,
+          aliases: ["milo", "milo caliente"]
+        },
+        {
+          id: "te_chai",
+          nombre: "Té chai",
+          precio: 8500,
+          aliases: ["te chai", "té chai", "chai"]
+        },
+        {
           id: "coca_cola",
           nombre: "Coca Cola",
           precio: 5900,
