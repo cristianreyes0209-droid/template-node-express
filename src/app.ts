@@ -3442,12 +3442,14 @@ if (
     return res.sendStatus(200);
   }
 
-  // 5. Solicitud genérica de crepe ("otra", "una más", "lo mismo", etc.)
+  // 5. Solicitud genérica de crepe ("otra", "una más", "lo mismo", "crepe"/"creps"/typos, etc.)
   const SOLICITUD_GENERICA_PATTERNS = ["otra", "otro", "una mas", "uno mas", "un mas", "una más", "uno más", "un más", "lo mismo", "igual", "quiero otra", "quiero otro", "quiero mas", "quiero más"];
-  const esGenerico = lower === "crepe" || SOLICITUD_GENERICA_PATTERNS.some(p => lower === p || lower.includes(p));
+  const esPalabraCrepeGenerica = /^(crepe|creps?|creeps?|chepes?|creppes?)s?$/.test(lower.trim());
+  const esGenerico = esPalabraCrepeGenerica || SOLICITUD_GENERICA_PATTERNS.some(p => lower === p || lower.includes(p));
   if (esGenerico) {
     await sendWhatsAppMessage(phone,
-      "¿Qué crepe deseas agregar? 😊\n\nEj: Hawaiana, Ranchera, París, Pollo y Champiñones, Especial..."
+      "¿Qué crepe deseas agregar? 😊\n\nEj: Hawaiana, Ranchera, París, Pollo y Champiñones, Especial...\n\n" +
+      "O si prefieres, aquí puedes ver toda la carta: " + cartaLink(customer)
     );
     return res.sendStatus(200);
   }
@@ -5037,7 +5039,8 @@ return res.sendStatus(200);
 );
 return res.sendStatus(200);
 } else if (currentOrder?.step === "esperando_jalapenos") {
-  const withJalapenos = lower === "con_jalapenos" || lower.includes("con") || lower.includes("jalap");
+  const sinJalapenos = lower === "sin_jalapenos" || lower.includes("sin");
+  const withJalapenos = !sinJalapenos && (lower === "con_jalapenos" || lower.includes("con") || lower.includes("jalap"));
   // Actualizar la observación del último item (la Mexicana)
   const orderJal = getOrder(phone)!;
   const lastItemJal = orderJal.items[orderJal.items.length - 1];
