@@ -5133,16 +5133,26 @@ return res.sendStatus(200);
   return res.sendStatus(200);
 
 } else if (currentOrder?.step === "esperando_nombre") {
-  // El cliente está tratando de agregar otro producto en vez de dar su nombre
-  // (ej. "y 1 crepe mexicano") → agregarlo al pedido y volver a pedir el nombre.
-  const intentoProductoNombre = parseOrder(text).items;
-  if (intentoProductoNombre.length > 0) {
-    createOrUpdateOrder(phone, intentoProductoNombre);
-    const nombresAgregadosN = intentoProductoNombre.map((i: any) => i.producto).join(", ");
-    await sendWhatsAppMessage(phone, `➕ Agregué *${nombresAgregadosN}* a tu pedido.\n\nAhora sí, ¿cuál es tu nombre? 😊`);
-    return res.sendStatus(200);
-  }
   const nombreRecibido = text.trim();
+  // Si el texto ya parece un nombre simple y corto, no intentar matchearlo contra productos
+  // del menú primero — el matching difuso de parseOrder puede confundir nombres propios con
+  // productos fonéticamente parecidos (ej. "Mara"→"Jugo de Mora", "Tatiana"→"Italiana").
+  const pareceNombreSimple =
+    nombreValido(nombreRecibido) &&
+    nombreRecibido.split(/\s+/).filter(Boolean).length <= 3 &&
+    !/\d/.test(nombreRecibido);
+
+  if (!pareceNombreSimple) {
+    // El cliente está tratando de agregar otro producto en vez de dar su nombre
+    // (ej. "y 1 crepe mexicano") → agregarlo al pedido y volver a pedir el nombre.
+    const intentoProductoNombre = parseOrder(text).items;
+    if (intentoProductoNombre.length > 0) {
+      createOrUpdateOrder(phone, intentoProductoNombre);
+      const nombresAgregadosN = intentoProductoNombre.map((i: any) => i.producto).join(", ");
+      await sendWhatsAppMessage(phone, `➕ Agregué *${nombresAgregadosN}* a tu pedido.\n\nAhora sí, ¿cuál es tu nombre? 😊`);
+      return res.sendStatus(200);
+    }
+  }
   const INVALIDOS_NOMBRE = new Set([
     "confirmar", "agregar_mas", "agregar", "eliminar", "recoger",
     "domicilio", "nequi", "efectivo", "bancolombia", "si", "sí", "no",
@@ -5162,6 +5172,12 @@ return res.sendStatus(200);
   const palabrasNombre = nombreRecibido.split(/\s+/).filter(Boolean).length;
   const pareceFraseNoNombre = palabrasNombre > 3 || (!pareceDireccionNombre && !nombreValido(nombreRecibido));
   if (INVALIDOS_NOMBRE.has(nombreRecibido.toLowerCase()) || nombreRecibido.length < 2 || esSaludoNombre || pareceDireccionNombre || pareceFraseNoNombre) {
+    // Si no es nombre ni producto ni dirección/saludo, puede ser una observación real del
+    // cliente (ej. "que no estén tostadas, que estén blanditas") — guardarla para que no se
+    // pierda, en vez de descartar el texto silenciosamente.
+    if (!esSaludoNombre && !pareceDireccionNombre && nombreRecibido.length >= 8) {
+      updateOrderGeneralNotes(phone, nombreRecibido);
+    }
     const msgNombre = pareceDireccionNombre
       ? "Eso parece una dirección 😊 Primero dime solo tu *nombre* (la dirección te la pido enseguida)."
       : pareceFraseNoNombre
