@@ -196,6 +196,27 @@ async function tomarEspera(suc: SucKey): Promise<string[]> {
   } catch (e) { console.error("❌ Error tomarEspera:", e); return []; }
 }
 
+// Timers para auto-reanudar una pausa pasado N minutos (evita que una pausa quede indefinida
+// por accidente). "Resto del día" no programa timer — se reanuda solo manualmente, como antes.
+const pausaAutoTimers: Record<SucKey, ReturnType<typeof setTimeout> | undefined> = { la_villa: undefined, circunvalar: undefined };
+
+async function reanudarSucursal(suc: SucKey): Promise<number> {
+  clearTimeout(pausaAutoTimers[suc]);
+  pausaAutoTimers[suc] = undefined;
+  pausaSuc[suc] = false;
+  await setConfig(`pausa_${suc}`, "0");
+  const espera = await tomarEspera(suc);
+  let avisados = 0;
+  for (const tel of espera) {
+    try {
+      await sendWhatsAppMessage(tel,
+        `🎉 ¡Ya estamos listos para tomar tu pedido en *${nombreSucursal(suc)}*! Si aún estás interesado/a, escríbeme y con gusto continuamos 🥞😊`);
+      avisados++;
+    } catch (e) { console.error("❌ Aviso reanudación:", e); }
+  }
+  return avisados;
+}
+
 function isWithinBusinessHours(_tipoEntrega: "domicilio" | "recoger"): boolean {
   const bogotaStr = new Date().toLocaleString("en-US", { timeZone: "America/Bogota" });
   const bogotaDate = new Date(bogotaStr);
@@ -786,9 +807,26 @@ function limpiarCamposPedido(order: any) {
 
 const DULCES_CON_QUESO_IDS = new Set(["nutella_crepe", "chocolate_crepe", "arequipe_crepe"]);
 
+// Si el texto nombra explícitamente otro producto YA en el carrito (ej. "el de chocolate también
+// es con queso", refiriéndose al Chocolate y no al último ítem agregado, que puede ser otro
+// distinto), corrige ESE ítem en vez de asumir siempre el último.
+function elegirItemObjetivoPorTexto(order: any, textoRaw: string): any {
+  if (order.items.length > 1) {
+    const t = textoRaw.toLowerCase();
+    for (let i = order.items.length - 1; i >= 0; i--) {
+      const nombre = (order.items[i].producto || "").toLowerCase().trim();
+      if (nombre && new RegExp(`\\b${nombre.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(t)) {
+        return order.items[i];
+      }
+    }
+  }
+  return order.items[order.items.length - 1];
+}
+
 // Aplica adiciones ("adicional de X"/"con X") y observaciones ("sin X"/"poco X") escritas como
-// texto libre al ÚLTIMO ítem del carrito. Reutiliza los extractores del parser (basados en
-// disparadores, que NO toman "sin X" como extra). Devuelve el resumen aplicado o null.
+// texto libre al ítem del carrito al que se refiera el texto (o al último si no nombra ninguno
+// en particular). Reutiliza los extractores del parser (basados en disparadores, que NO toman
+// "sin X" como extra). Devuelve el resumen aplicado o null.
 function modificarItemPorTexto(order: any, textoRaw: string): { agregados: string[]; obs?: string } | null {
   if (!order?.items?.length) return null;
 
@@ -809,7 +847,7 @@ function modificarItemPorTexto(order: any, textoRaw: string): { agregados: strin
     }
   }
 
-  const lastItem = order.items[order.items.length - 1];
+  const lastItem = elegirItemObjetivoPorTexto(order, textoRaw);
   const extraProducts = ((menu.categorias as any[]).find((c: any) => c.id === "extras")?.productos) || [];
   const prod = (menu.categorias as any[]).flatMap((c: any) => c.productos).find((p: any) => p.id === lastItem.productoId);
 
@@ -832,21 +870,32 @@ function modificarItemPorTexto(order: any, textoRaw: string): { agregados: strin
 // Modificador por-ítem: "solo uno sin champiñones", "una de ellas marcada" → separa 1 unidad de una
 // línea con cantidad>1 en su propia línea con esa observación (así la cocina distingue). Devuelve
 // {producto, obs, restante} o null. Solo actúa si hay EXACTAMENTE UNA línea con cantidad>1 (sin ambigüedad).
-function separarUnidadPorTexto(order: any, textoRaw: string): { producto: string; obs: string; restante: number } | null {
+// También cubre "sería solo 1 crepe"/"mejor que sean 1" (reducción pura, sin modificador) — en ese
+// caso no separa una línea nueva, solo baja la cantidad (soloReduccion:true).
+function separarUnidadPorTexto(order: any, textoRaw: string): { producto: string; obs: string; restante: number; soloReduccion?: boolean } | null {
   if (!order?.items?.length) return null;
   const t = (textoRaw || "").toLowerCase().trim();
-  const tienePorUna = /\b(solo\s+)?(uno|una)\b/.test(t) || /\buno de ellos\b|\buna de ellas\b/.test(t);
-  const tieneModificador = /\b(sin|con|marca(r|do|da)?|aparte|poco|bien|extra)\b/.test(t);
-  if (!tienePorUna || !tieneModificador) return null;
+  const tienePorUna = /\b(solo\s+)?(uno|una|1)\b/.test(t) || /\buno de ellos\b|\buna de ellas\b/.test(t);
+  if (!tienePorUna) return null;
   const multi = order.items.filter((it: any) => (it.cantidad || 1) > 1);
   if (multi.length !== 1) return null;               // ambiguo o nada que separar
   const linea = multi[0];
-  // obs = texto sin el prefijo "solo uno/una/un (de ellos/ellas)"
-  const obs = textoRaw.trim()
-    .replace(/^\s*(solo\s+)?(uno|una|un|1)\b\s*(de\s+ell[oa]s)?\s*/i, "")
+  // Texto sin el prefijo "(sería) (solo) uno/una/un/1 (de ellos/ellas)"
+  const resto = textoRaw.trim()
+    .replace(/^\s*(ser(í|i)a\s+)?(mejor\s+)?(que\s+(sea|fuera)\s+)?(solo\s+)?(uno|una|un|1)\b\s*(de\s+ell[oa]s)?\s*/i, "")
     .replace(/^[,:;\s]+/, "")
     .trim();
-  if (!obs) return null;
+  const tieneModificador = /\b(sin|con|marca(r|do|da)?|aparte|poco|bien|extra)\b/.test(t);
+  if (!tieneModificador) {
+    // Sin modificador real → es una reducción pura de cantidad (ej. "Sería solo 1 crepe"), no
+    // hay nada que distinguir en una línea aparte. Solo se acepta si lo que sobra del texto es
+    // vacío o es una referencia genérica al producto (no otra instrucción distinta).
+    const esSoloReferenciaProducto = !resto || new RegExp(`^(crepe|crep|${linea.producto.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})s?$`, "i").test(resto);
+    if (!esSoloReferenciaProducto) return null;
+    linea.cantidad = (linea.cantidad || 1) - 1;
+    return { producto: linea.producto, obs: "", restante: linea.cantidad, soloReduccion: true };
+  }
+  if (!resto) return null;
   linea.cantidad = (linea.cantidad || 1) - 1;
   order.items.push({
     productoId: linea.productoId,
@@ -854,10 +903,38 @@ function separarUnidadPorTexto(order: any, textoRaw: string): { producto: string
     precio: linea.precio,
     variante: linea.variante,
     cantidad: 1,
-    observaciones: obs,
+    observaciones: resto,
     extras: []
   });
-  return { producto: linea.producto, obs, restante: linea.cantidad };
+  return { producto: linea.producto, obs: resto, restante: linea.cantidad };
+}
+
+// Tras responder jalapeños/queso para UN producto, revisa si quedan otros productos del mismo
+// mensaje esperando la misma pregunta (ej. "Chocolate y Nutella" → hay que preguntar por los 2,
+// no solo por el último). Si hay, pregunta por el siguiente y devuelve true (el caller debe
+// retornar ya); si no, devuelve false para que el caller siga con el resumen normal.
+async function avanzarPreguntaPendiente(phone: string, order: any): Promise<boolean> {
+  const cola = order.preguntasPendientes as { tipo: "jalapenos" | "queso"; item: any }[] | undefined;
+  if (!cola || cola.length === 0) {
+    order.itemPreguntaActual = undefined;
+    return false;
+  }
+  const siguiente = cola.shift()!;
+  order.itemPreguntaActual = siguiente.item;
+  if (siguiente.tipo === "jalapenos") {
+    updateOrderStep(phone, "esperando_jalapenos");
+    await sendWhatsAppButtons(phone,
+      `¿Deseas tu ${siguiente.item.producto} con jalapeños o sin jalapeños?`,
+      [{ id: "con_jalapenos", title: "Con jalapeños 🌶️" }, { id: "sin_jalapenos", title: "Sin jalapeños" }]
+    );
+  } else {
+    updateOrderStep(phone, "esperando_queso_dulce");
+    await sendWhatsAppButtons(phone,
+      `¿Deseas tu ${siguiente.item.producto} con queso o sin queso? 🧀`,
+      [{ id: "con_queso_dulce", title: "Con queso 🧀" }, { id: "sin_queso_dulce", title: "Sin queso" }]
+    );
+  }
+  return true;
 }
 
 function getObservacionGeneralTexto(order: any) {
@@ -2108,8 +2185,10 @@ if (!esBoton && tipoMensaje === "text" && stepsCarritoSplit.has(currentOrder?.st
     updateOrderStep(phone, "post_agregar_producto");
     currentOrder = getOrder(phone)!;
     const resumenSplit = currentOrder.items.map((i: any) => formatLineaItem(i, true)).join("\n");
-    await sendWhatsAppButtons(phone,
-      `🔖 Dejé *1 ${split.producto}* con: _${split.obs}_ y ${split.restante} más normal(es) 👍\n\n${resumenSplit}\n\n¿Qué deseas hacer?`,
+    const mensajeSplit = split.soloReduccion
+      ? `👌 Dejé *${split.restante} ${split.producto}* (reduje la cantidad)\n\n${resumenSplit}\n\n¿Qué deseas hacer?`
+      : `🔖 Dejé *1 ${split.producto}* con: _${split.obs}_ y ${split.restante} más normal(es) 👍\n\n${resumenSplit}\n\n¿Qué deseas hacer?`;
+    await sendWhatsAppButtons(phone, mensajeSplit,
       [{ id: "confirmar", title: "✅ Confirmar" }, { id: "agregar_mas", title: "➕ Agregar" }, { id: "eliminar", title: "🗑️ Quitar" }]
     );
     return res.sendStatus(200);
@@ -2717,6 +2796,7 @@ const esVerboCancelar =
   lower.includes("ya no quiero el pedido") || lower.includes("ya no quiero mi pedido");
 const esIntentoCancelarPedido = !esBoton && esVerboCancelar && (
   lower.includes("pedido") || lower.includes("orden") || lower.includes("compra") ||
+  /\b(este|esta|eso|esto)\b/.test(lower) || // referente implícito: "cancelar este", "cancela eso"
   currentOrder?.step === "confirmado"
 );
 if (esIntentoCancelarPedido && currentOrder?.step !== "esperando_confirmacion_cancelacion") {
@@ -4999,25 +5079,37 @@ return res.sendStatus(200);
     }
   }
 
-  // Preguntas post-producto
-  const lastItem = parsedItems[parsedItems.length - 1];
+  // Preguntas post-producto (jalapeños para mexicana, queso para dulces) — se hace UNA por
+  // cada producto que la necesite, no solo para el último del mensaje (ej. "Chocolate y Nutella"
+  // debe preguntar por los dos, no solo por el último).
   const DULCES_IDS = new Set(["nutella_crepe", "chocolate_crepe", "arequipe_crepe"]);
-  if (lastItem?.productoId === "mexicana" || lastItem?.producto?.toLowerCase().includes("mexican")) {
-    updateOrderStep(phone, "esperando_jalapenos");
-    currentOrder = getOrder(phone)!;
-    await sendWhatsAppButtons(phone,
-      `¿Deseas tu ${lastItem.producto} con jalapeños o sin jalapeños?`,
-      [{ id: "con_jalapenos", title: "Con jalapeños 🌶️" }, { id: "sin_jalapenos", title: "Sin jalapeños" }]
-    );
-    return res.sendStatus(200);
+  const colaPreguntas: { tipo: "jalapenos" | "queso"; item: any }[] = [];
+  for (const it of parsedItems) {
+    if (it?.productoId === "mexicana" || it?.producto?.toLowerCase().includes("mexican")) {
+      colaPreguntas.push({ tipo: "jalapenos", item: it });
+    } else if (DULCES_IDS.has(it?.productoId)) {
+      colaPreguntas.push({ tipo: "queso", item: it });
+    }
   }
-  if (DULCES_IDS.has(lastItem?.productoId)) {
-    updateOrderStep(phone, "esperando_queso_dulce");
-    currentOrder = getOrder(phone)!;
-    await sendWhatsAppButtons(phone,
-      `¿Deseas tu ${lastItem.producto} con queso o sin queso? 🧀`,
-      [{ id: "con_queso_dulce", title: "Con queso 🧀" }, { id: "sin_queso_dulce", title: "Sin queso" }]
-    );
+  if (colaPreguntas.length > 0) {
+    const primera = colaPreguntas.shift()!;
+    currentOrder.preguntasPendientes = colaPreguntas;
+    currentOrder.itemPreguntaActual = primera.item;
+    if (primera.tipo === "jalapenos") {
+      updateOrderStep(phone, "esperando_jalapenos");
+      currentOrder = getOrder(phone)!;
+      await sendWhatsAppButtons(phone,
+        `¿Deseas tu ${primera.item.producto} con jalapeños o sin jalapeños?`,
+        [{ id: "con_jalapenos", title: "Con jalapeños 🌶️" }, { id: "sin_jalapenos", title: "Sin jalapeños" }]
+      );
+    } else {
+      updateOrderStep(phone, "esperando_queso_dulce");
+      currentOrder = getOrder(phone)!;
+      await sendWhatsAppButtons(phone,
+        `¿Deseas tu ${primera.item.producto} con queso o sin queso? 🧀`,
+        [{ id: "con_queso_dulce", title: "Con queso 🧀" }, { id: "sin_queso_dulce", title: "Sin queso" }]
+      );
+    }
     return res.sendStatus(200);
   }
   const order = getOrder(phone)!;
@@ -5041,13 +5133,15 @@ return res.sendStatus(200);
 } else if (currentOrder?.step === "esperando_jalapenos") {
   const sinJalapenos = lower === "sin_jalapenos" || lower.includes("sin");
   const withJalapenos = !sinJalapenos && (lower === "con_jalapenos" || lower.includes("con") || lower.includes("jalap"));
-  // Actualizar la observación del último item (la Mexicana)
+  // Actualizar la observación del item al que realmente se le preguntó (no siempre es el último,
+  // ej. si el mensaje traía varios productos que necesitaban su propia pregunta).
   const orderJal = getOrder(phone)!;
-  const lastItemJal = orderJal.items[orderJal.items.length - 1];
+  const lastItemJal = orderJal.itemPreguntaActual || orderJal.items[orderJal.items.length - 1];
   if (lastItemJal) {
     const obsActual = lastItemJal.observaciones ? lastItemJal.observaciones + ", " : "";
     lastItemJal.observaciones = withJalapenos ? obsActual + "con jalapeños" : obsActual + "sin jalapeños";
   }
+  if (await avanzarPreguntaPendiente(phone, orderJal)) return res.sendStatus(200);
   updateOrderStep(phone, "post_agregar_producto");
   currentOrder = getOrder(phone)!;
   const resumenJal = currentOrder.items.map((item: any) => formatLineaItem(item, true)).join("\n");
@@ -5060,7 +5154,7 @@ return res.sendStatus(200);
 } else if (currentOrder?.step === "esperando_queso_dulce") {
   const mencionaQueso = lower === "con_queso_dulce" || lower === "sin_queso_dulce" || lower.includes("queso") || lower === "con" || lower === "sin";
   if (!mencionaQueso) {
-    const lastItemQDRepeat = currentOrder.items[currentOrder.items.length - 1];
+    const lastItemQDRepeat = currentOrder.itemPreguntaActual || currentOrder.items[currentOrder.items.length - 1];
     await sendWhatsAppButtons(phone,
       `Perdón, no te entendí 😊 ¿Deseas tu ${lastItemQDRepeat?.producto || "crepe"} con queso o sin queso? 🧀`,
       [{ id: "con_queso_dulce", title: "Con queso 🧀" }, { id: "sin_queso_dulce", title: "Sin queso" }]
@@ -5069,7 +5163,7 @@ return res.sendStatus(200);
   }
   const withQueso = lower === "con_queso_dulce" || lower.includes("con queso") || lower === "con";
   const orderQD = getOrder(phone)!;
-  const lastItemQD = orderQD.items[orderQD.items.length - 1];
+  const lastItemQD = orderQD.itemPreguntaActual || orderQD.items[orderQD.items.length - 1];
   if (lastItemQD) {
     // Eliminar cualquier extra de queso que el parser haya agregado (no tiene costo en crepes dulces)
     lastItemQD.extras = (lastItemQD.extras || []).filter(
@@ -5078,6 +5172,7 @@ return res.sendStatus(200);
     const obsActual = lastItemQD.observaciones ? lastItemQD.observaciones + ", " : "";
     lastItemQD.observaciones = withQueso ? obsActual + "con queso" : obsActual + "sin queso";
   }
+  if (await avanzarPreguntaPendiente(phone, orderQD)) return res.sendStatus(200);
   updateOrderStep(phone, "post_agregar_producto");
   currentOrder = getOrder(phone)!;
   const resumenQD = currentOrder.items.map((item: any) => formatLineaItem(item, true)).join("\n");
@@ -7522,7 +7617,7 @@ app.get('/api/pausa', (req, res) => {
 
 // Activar/desactivar pausa o alta demanda de una sede
 app.post('/api/pausa', async (req, res) => {
-  const { tipo, sucursal, activar, key } = req.body || {};
+  const { tipo, sucursal, activar, minutos, nombre, key } = req.body || {};
   const panelKey = (req.headers['x-panel-key'] as string | undefined) || key;
   if (!panelKey || panelKey !== process.env.PANEL_KEY) {
     return res.status(401).json({ ok: false, error: "Acceso no autorizado" });
@@ -7532,23 +7627,33 @@ app.post('/api/pausa', async (req, res) => {
   }
   const suc = sucursal as SucKey;
   const on = !!activar;
-  const cache = tipo === "pausa" ? pausaSuc : demandaSuc;
-  cache[suc] = on;
-  await setConfig(`${tipo}_${suc}`, on ? "1" : "0");
+
+  if (tipo === "pausa" && on && !String(nombre || "").trim()) {
+    return res.status(400).json({ ok: false, error: "Falta el nombre de quien pausa" });
+  }
 
   let avisados = 0;
-  if (tipo === "pausa" && !on) {
-    // Reanudar: avisar a los que quedaron esperando y limpiar la lista
-    const espera = await tomarEspera(suc);
-    for (const tel of espera) {
-      try {
-        await sendWhatsAppMessage(tel,
-          `🎉 ¡Ya estamos listos para tomar tu pedido en *${nombreSucursal(suc)}*! Si aún estás interesado/a, escríbeme y con gusto continuamos 🥞😊`);
-        avisados++;
-      } catch (e) { console.error("❌ Aviso reanudación:", e); }
+  let hasta: string | null = null;
+
+  if (tipo === "pausa" && on) {
+    pausaSuc[suc] = true;
+    await setConfig(`pausa_${suc}`, "1");
+    clearTimeout(pausaAutoTimers[suc]);
+    pausaAutoTimers[suc] = undefined;
+    const minutosValidos = [5, 10, 30].includes(Number(minutos)) ? Number(minutos) : null;
+    if (minutosValidos) {
+      pausaAutoTimers[suc] = setTimeout(() => { reanudarSucursal(suc).catch(e => console.error("❌ Auto-reanudar:", e)); }, minutosValidos * 60000);
+      hasta = new Date(Date.now() + minutosValidos * 60000).toISOString();
     }
+    console.log(`⏸️ ${nombreSucursal(suc)} pausada por: ${String(nombre).trim()}${minutosValidos ? ` (${minutosValidos} min)` : " (resto del día)"}`);
+  } else if (tipo === "pausa" && !on) {
+    avisados = await reanudarSucursal(suc);
+  } else {
+    demandaSuc[suc] = on;
+    await setConfig(`demanda_${suc}`, on ? "1" : "0");
   }
-  return res.json({ ok: true, pausa: { ...pausaSuc }, demanda: { ...demandaSuc }, avisados });
+
+  return res.json({ ok: true, pausa: { ...pausaSuc }, demanda: { ...demandaSuc }, avisados, hasta, pausadoPor: tipo === "pausa" && on ? String(nombre).trim() : null });
 });
 
 app.post('/api/bot-toggle', async (req, res) => {

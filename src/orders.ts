@@ -79,6 +79,8 @@ export type CustomerOrder = {
   pendingProduct?: { id: string; nombre: string; precio: number };
   pendingProductQuery?: { id: string; nombre: string; precio: number };
   itemsPendientes?: { productoId: string; cantidad: number }[];
+  preguntasPendientes?: { tipo: "jalapenos" | "queso"; item: OrderItem }[];
+  itemPreguntaActual?: OrderItem; // ítem al que se le está preguntando jalapeños/queso ahora mismo
   inactivityPending?: boolean;
   vieneDeCarta?: boolean;
   gpsDistanciaKm?: number;

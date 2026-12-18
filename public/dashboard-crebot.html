@@ -295,8 +295,8 @@
         </div>
         <button class="btn" id="soundBtn" onclick="toggleSonido()" title="Activar/silenciar alertas de sonido">🔔 Alertas</button>
         <button class="btn" id="autoPrintBtn" onclick="toggleAutoPrint()" title="Auto-imprimir localmente los pedidos nuevos de Circunvalar">🖨️ Auto Circ.</button>
-        <button class="btn" id="pauseVillaBtn" onclick="togglePausa('pausa','la_villa')" title="Pausar/reanudar pedidos de La Villa">⏸️ Pausar Villa</button>
-        <button class="btn" id="pauseCircBtn" onclick="togglePausa('pausa','circunvalar')" title="Pausar/reanudar pedidos de Circunvalar">⏸️ Pausar Circ.</button>
+        <button class="btn" id="pauseVillaBtn" onclick="onPausaClick(event,'la_villa')" title="Pausar/reanudar pedidos de La Villa">⏸️ Pausar Villa</button>
+        <button class="btn" id="pauseCircBtn" onclick="onPausaClick(event,'circunvalar')" title="Pausar/reanudar pedidos de Circunvalar">⏸️ Pausar Circ.</button>
         <button class="btn" id="demVillaBtn" onclick="togglePausa('demanda','la_villa')" title="Avisar alta demanda (demora) en La Villa">🔥 Demanda Villa</button>
         <button class="btn" id="demCircBtn" onclick="togglePausa('demanda','circunvalar')" title="Avisar alta demanda (demora) en Circunvalar">🔥 Demanda Circ.</button>
         <button class="btn primary" onclick="cargarDatos()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>Actualizar</button>
@@ -572,13 +572,13 @@ function actualizarBotonesSede(){
   set("demVillaBtn",   estadoSede.demanda.la_villa,    "🔥 Demanda Villa ON",  "🔥 Demanda Villa",  "#ea580c");
   set("demCircBtn",    estadoSede.demanda.circunvalar, "🔥 Demanda Circ. ON",  "🔥 Demanda Circ.",  "#ea580c");
 }
-async function togglePausa(tipo, suc){
+async function togglePausa(tipo, suc, extra){
   const activar = !estadoSede[tipo][suc];
   try{
     const r = await fetch(API+"/api/pausa", {
       method:"POST",
       headers:{ "Content-Type":"application/json", "x-panel-key": sessionKey },
-      body: JSON.stringify({ tipo, sucursal: suc, activar, key: sessionKey })
+      body: JSON.stringify({ tipo, sucursal: suc, activar, key: sessionKey, ...(extra||{}) })
     });
     const j = await r.json().catch(()=>({}));
     if(!r.ok || !j.ok) throw new Error(j.error||"HTTP "+r.status);
@@ -586,11 +586,70 @@ async function togglePausa(tipo, suc){
     actualizarBotonesSede();
     const nom = suc === "circunvalar" ? "Circunvalar" : "La Villa";
     if(tipo === "pausa"){
-      showToast(activar ? `⏸️ ${nom} pausada` : `▶️ ${nom} reanudada${j.avisados?` — avisados ${j.avisados}`:""}`);
+      if(activar){
+        const dur = extra && extra.minutos ? `${extra.minutos} min` : "resto del día";
+        showToast(`⏸️ ${nom} pausada por ${j.pausadoPor||"?"} (${dur})`);
+      } else {
+        showToast(`▶️ ${nom} reanudada${j.avisados?` — avisados ${j.avisados}`:""}`);
+      }
     } else {
       showToast(activar ? `🔥 Alta demanda ${nom} activada` : `✅ Alta demanda ${nom} desactivada`);
     }
   }catch(e){ showToast("❌ "+(e.message||"No se pudo cambiar")); }
+}
+
+/* Menú de duración al pausar (evita pausas accidentales e indefinidas) */
+let pausaMenuEl = null;
+function cerrarPausaMenu(){
+  if(pausaMenuEl){ pausaMenuEl.remove(); pausaMenuEl = null; }
+  document.removeEventListener("click", onDocClickCerrarPausaMenu, true);
+  document.removeEventListener("keydown", onEscCerrarPausaMenu, true);
+}
+function onDocClickCerrarPausaMenu(e){
+  if(pausaMenuEl && !pausaMenuEl.contains(e.target)) cerrarPausaMenu();
+}
+function onEscCerrarPausaMenu(e){
+  if(e.key === "Escape") cerrarPausaMenu();
+}
+function onPausaClick(ev, suc){
+  if(estadoSede.pausa[suc]){
+    // Ya está pausada → reanudar directo, sin pedir nada (acción "segura")
+    togglePausa('pausa', suc);
+    return;
+  }
+  cerrarPausaMenu();
+  const nom = suc === "circunvalar" ? "Circunvalar" : "La Villa";
+  const btn = ev.currentTarget;
+  const rect = btn.getBoundingClientRect();
+  const menu = document.createElement("div");
+  menu.style.cssText = `position:fixed;top:${rect.bottom+6}px;left:${rect.left}px;z-index:300;background:#fff;border:1px solid var(--border,#ddd);border-radius:9px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:8px;display:flex;flex-direction:column;gap:6px;min-width:160px`;
+  const opciones = [
+    { label: "5 minutos", minutos: 5 },
+    { label: "10 minutos", minutos: 10 },
+    { label: "30 minutos", minutos: 30 },
+    { label: "Resto del día", minutos: null }
+  ];
+  for(const op of opciones){
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.textContent = op.label;
+    b.onclick = (e) => {
+      e.stopPropagation();
+      cerrarPausaMenu();
+      const nombre = (prompt(`¿Quién está pausando los pedidos de ${nom}?`) || "").trim();
+      if(!nombre) return;
+      const extra = { nombre };
+      if(op.minutos) extra.minutos = op.minutos;
+      togglePausa('pausa', suc, extra);
+    };
+    menu.appendChild(b);
+  }
+  document.body.appendChild(menu);
+  pausaMenuEl = menu;
+  setTimeout(() => {
+    document.addEventListener("click", onDocClickCerrarPausaMenu, true);
+    document.addEventListener("keydown", onEscCerrarPausaMenu, true);
+  }, 0);
 }
 
 let seenPedidoIds = new Set();
